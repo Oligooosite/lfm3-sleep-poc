@@ -116,6 +116,7 @@ def generate_hf(tasks: list[dict], model_id: str, max_tokens: int, load_in_4bit:
                     **inputs,
                     max_new_tokens=max_tokens,
                     do_sample=False,
+                    use_cache=False,
                     repetition_penalty=MODEL_CFG.repetition_penalty,
                 )
             gen_ids = out[0][inputs["input_ids"].shape[-1] :]

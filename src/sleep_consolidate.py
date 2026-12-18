@@ -187,21 +187,18 @@ def sleep_consolidate_task(
         if (epoch - 1) % rollout_every == 0:
             # 1) Batched On-Policy Rollout from Student (no passage in context)
             model.eval()
-            model.config.use_cache = True
-            try:
-                with torch.no_grad():
-                    rollout_out = model.generate(
-                        input_ids=batch_student_input_ids,
-                        attention_mask=batch_student_attention_mask,
-                        max_new_tokens=rollout_max_tokens,
-                        do_sample=True,
-                        temperature=SLEEP_CFG.rollout_temperature,
-                        top_k=MODEL_CFG.top_k,
-                        pad_token_id=pad_id,
-                        use_cache=True,
-                    )
-            finally:
-                model.config.use_cache = False
+            model.config.use_cache = False
+            with torch.no_grad():
+                rollout_out = model.generate(
+                    input_ids=batch_student_input_ids,
+                    attention_mask=batch_student_attention_mask,
+                    max_new_tokens=rollout_max_tokens,
+                    do_sample=True,
+                    temperature=SLEEP_CFG.rollout_temperature,
+                    top_k=MODEL_CFG.top_k,
+                    pad_token_id=pad_id,
+                    use_cache=False,
+                )
 
             cached_rollouts = []
             for i, item in enumerate(prepared):

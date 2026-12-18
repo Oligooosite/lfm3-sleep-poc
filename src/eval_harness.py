@@ -59,6 +59,7 @@ def answer_query_hf(model, tokenizer, question: str, passage: str | None = None)
             **inputs,
             max_new_tokens=MODEL_CFG.max_new_tokens,
             do_sample=False,
+            use_cache=False,
             repetition_penalty=MODEL_CFG.repetition_penalty,
             pad_token_id=tokenizer.pad_token_id,
         )
@@ -156,7 +157,7 @@ def evaluate_hf(
     summary = {}
 
     for m in modes_to_run:
-        print(f"\n[Eval/HF] Running mode='{m}' ...")
+        print(f"\n[Eval/HF] Running mode='{m}' ...", flush=True)
         if m in ("base", "wake"):
             res = {"tasks": {}, "general_retention": {}}
             for t in tasks:

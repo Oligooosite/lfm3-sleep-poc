@@ -133,6 +133,7 @@ def main() -> None:
                 do_sample=True,
                 temperature=0.8,
                 top_k=50,
+                use_cache=False,
                 pad_token_id=tokenizer.pad_token_id,
             )
             gen_ids = out[0][inputs["input_ids"].shape[-1] :]
