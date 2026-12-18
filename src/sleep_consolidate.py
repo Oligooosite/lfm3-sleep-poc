@@ -120,7 +120,7 @@ def sleep_consolidate_task(
     epochs: int,
     lr: float,
     rollout_max_tokens: int = 32,
-    rollout_every: int = 2,
+    rollout_every: int = 1,
 ) -> object:
     task_id = task["task_id"]
     adapter_name = f"lora_slow_{task_id}"
@@ -157,6 +157,7 @@ def sleep_consolidate_task(
             {
                 "ref_answer": ref_answer,
                 "ref_tokens": ref_tokens,
+                "ref_ids": ref_ids,
                 "student_prompt_ids": student_prompt_ids,
                 "teacher_prompt_ids": teacher_prompt_ids,
                 "anchor_seq": anchor_seq,
@@ -211,12 +212,19 @@ def sleep_consolidate_task(
                 # 2) LTI Reward (Levenshtein similarity against target fact)
                 lti_sim = levenshtein_similarity(gen_text, item["ref_answer"])
 
-                # 3) Teacher Logits on Student's On-Policy Rollout (Shared Base, adapter disabled)
+                # When student rollout is still a refusal/miss (lti_sim < 0.15), distill teacher
+                # logits over target ref_ids (off-policy GKD seeding); once seeded, switch to
+                # on-policy Reverse KL over the student's own rollout gen_ids.
+                kl_target_ids = item["ref_ids"] if lti_sim < 0.15 else gen_ids
+
+                # 3) Teacher Logits on target sequence (Shared Base, adapter disabled)
                 teacher_seq = torch.tensor(
-                    [item["teacher_prompt_ids"] + gen_ids], dtype=torch.long, device=model.device
+                    [item["teacher_prompt_ids"] + kl_target_ids],
+                    dtype=torch.long,
+                    device=model.device,
                 )
                 t_start = len(item["teacher_prompt_ids"]) - 1
-                t_end = t_start + len(gen_ids)
+                t_end = t_start + len(kl_target_ids)
                 with model.disable_adapter(), torch.no_grad():
                     t_logits = (
                         model(input_ids=teacher_seq, use_cache=False)
@@ -225,10 +233,12 @@ def sleep_consolidate_task(
                     )
 
                 student_seq = torch.tensor(
-                    [item["student_prompt_ids"] + gen_ids], dtype=torch.long, device=model.device
+                    [item["student_prompt_ids"] + kl_target_ids],
+                    dtype=torch.long,
+                    device=model.device,
                 )
                 s_start = len(item["student_prompt_ids"]) - 1
-                s_end = s_start + len(gen_ids)
+                s_end = s_start + len(kl_target_ids)
                 cached_rollouts.append(
                     {
                         "lti_sim": lti_sim,
@@ -308,7 +318,7 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=SLEEP_CFG.epochs)
     parser.add_argument("--lr", type=float, default=SLEEP_CFG.lr)
     parser.add_argument("--rollout-max-tokens", type=int, default=32)
-    parser.add_argument("--rollout-every", type=int, default=2)
+    parser.add_argument("--rollout-every", type=int, default=1)
     parser.add_argument("--tasks-file", type=Path, default=DATA_DIR / "tasks.jsonl")
     parser.add_argument("--bank-dir", type=Path, default=SLEEP_CFG.sleep_bank_dir)
     args = parser.parse_args()

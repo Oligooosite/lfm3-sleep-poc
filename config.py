@@ -33,13 +33,13 @@ class LoRAConfig:
 
 @dataclass
 class SleepConfig:
-    epochs: int = 4
-    lr: float = 2e-4
+    epochs: int = 6
+    lr: float = 3e-4
     weight_decay: float = 0.01
-    kl_temperature: float = 1.5
+    kl_temperature: float = 1.0
     # Balance between On-Policy Reverse KL (GKD) and LTI-weighted imitation anchor
-    gkd_weight: float = 0.6
-    lti_imitation_weight: float = 0.4
+    gkd_weight: float = 0.4
+    lti_imitation_weight: float = 0.6
     grad_clip: float = 1.0
     rollout_temperature: float = 0.7
     sleep_bank_dir: Path = field(default_factory=lambda: CHECKPOINT_DIR / "sleep_bank")

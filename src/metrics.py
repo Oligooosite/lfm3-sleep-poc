@@ -121,7 +121,9 @@ class MemoryRouter:
         if not self.records:
             return
         corpus = [r["prototype_text"] for r in self.records]
-        self._vectorizer = TfidfVectorizer(ngram_range=(1, 2), lowercase=True)
+        self._vectorizer = TfidfVectorizer(
+            ngram_range=(1, 2), lowercase=True, stop_words="english"
+        )
         self._matrix = self._vectorizer.fit_transform(corpus)
 
     def register(self, adapter_name: str, task_id: int, domain: str, prototype_text: str) -> None:
@@ -141,7 +143,7 @@ class MemoryRouter:
         )
         self._fit()
 
-    def route(self, query: str, min_similarity: float = 0.08) -> tuple[str | None, float]:
+    def route(self, query: str, min_similarity: float = 0.15) -> tuple[str | None, float]:
         """Return (adapter_name, score) or (None, score) if query looks like general knowledge."""
         if not self.records or self._vectorizer is None or self._matrix is None:
             return None, 0.0
