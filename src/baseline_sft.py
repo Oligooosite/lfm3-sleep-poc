@@ -17,6 +17,16 @@ from config import DATA_DIR, LORA_CFG, MODEL_CFG, SLEEP_CFG
 from src.metrics import load_jsonl
 
 
+def _to_token_ids(encoded) -> list[int]:
+    if isinstance(encoded, dict) or hasattr(encoded, "input_ids"):
+        encoded = encoded["input_ids"]
+    if isinstance(encoded, torch.Tensor):
+        encoded = encoded.tolist()
+    if encoded and isinstance(encoded[0], list):
+        encoded = encoded[0]
+    return [int(x) for x in encoded]
+
+
 def format_sft_example(tokenizer, question: str, answer: str) -> tuple[torch.Tensor, torch.Tensor]:
     prompt_msgs = [
         {"role": "system", "content": "Answer concisely and accurately from memory."},
@@ -38,6 +48,9 @@ def format_sft_example(tokenizer, question: str, answer: str) -> tuple[torch.Ten
         full_ids = tokenizer.apply_chat_template(
             full_msgs, add_generation_prompt=False, tokenize=True
         )
+
+    prompt_ids = _to_token_ids(prompt_ids)
+    full_ids = _to_token_ids(full_ids)
 
     input_ids = torch.tensor(full_ids, dtype=torch.long)
     labels = input_ids.clone()

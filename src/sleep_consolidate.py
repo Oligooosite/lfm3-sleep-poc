@@ -27,20 +27,31 @@ from config import DATA_DIR, LORA_CFG, MODEL_CFG, SLEEP_CFG
 from src.metrics import MemoryRouter, levenshtein_similarity, load_jsonl, strip_thinking
 
 
+def _to_token_ids(encoded) -> list[int]:
+    if isinstance(encoded, dict) or hasattr(encoded, "input_ids"):
+        encoded = encoded["input_ids"]
+    if isinstance(encoded, torch.Tensor):
+        encoded = encoded.tolist()
+    if encoded and isinstance(encoded[0], list):
+        encoded = encoded[0]
+    return [int(x) for x in encoded]
+
+
 def apply_template(tokenizer, messages: list[dict[str, str]], add_generation_prompt: bool) -> list[int]:
     try:
-        return tokenizer.apply_chat_template(
+        out = tokenizer.apply_chat_template(
             messages,
             add_generation_prompt=add_generation_prompt,
             enable_thinking=False,
             tokenize=True,
         )
     except TypeError:
-        return tokenizer.apply_chat_template(
+        out = tokenizer.apply_chat_template(
             messages,
             add_generation_prompt=add_generation_prompt,
             tokenize=True,
         )
+    return _to_token_ids(out)
 
 
 def build_teacher_prompt(tokenizer, passage: str, question: str) -> list[int]:
@@ -85,7 +96,7 @@ def sleep_consolidate_task(
     bank_dir: Path,
     epochs: int,
     lr: float,
-) -> None:
+) -> object:
     task_id = task["task_id"]
     adapter_name = f"lora_slow_{task_id}"
     print(f"\n[Sleep Stage 1] Unlocking low-rank expert '{adapter_name}' for Task {task_id}: {task['domain']}")
@@ -97,8 +108,7 @@ def sleep_consolidate_task(
         target_modules=LORA_CFG.target_modules,
         task_type="CAUSAL_LM",
     )
-    model = get_peft_model(base_model, lora_cfg, adapter_name=adapter_name)
-    model.set_adapter(adapter_name)
+    model = get_peft_model(base_model, lora_cfg)
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=SLEEP_CFG.weight_decay)
@@ -121,6 +131,7 @@ def sleep_consolidate_task(
             with torch.no_grad():
                 rollout_out = model.generate(
                     input_ids=s_prompt_tensor,
+                    attention_mask=torch.ones_like(s_prompt_tensor),
                     max_new_tokens=48,
                     do_sample=True,
                     temperature=SLEEP_CFG.rollout_temperature,
@@ -196,11 +207,12 @@ def sleep_consolidate_task(
     print(f"  [Consolidated] Frozen '{adapter_name}' -> {save_dir}")
 
     # 7) Synaptic Pruning: detach adapter & clear temporary memory
-    model.unload()
+    unloaded = model.unload()
     del optimizer
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+    return unloaded
 
 
 def main() -> None:
@@ -234,7 +246,7 @@ def main() -> None:
     router = MemoryRouter(args.bank_dir / "router_index.json")
 
     for task_id in args.tasks:
-        sleep_consolidate_task(
+        base_model = sleep_consolidate_task(
             base_model=base_model,
             tokenizer=tokenizer,
             task=all_tasks[task_id],
