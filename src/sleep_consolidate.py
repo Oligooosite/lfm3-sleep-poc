@@ -27,6 +27,13 @@ from config import DATA_DIR, LORA_CFG, MODEL_CFG, SLEEP_CFG
 from src.metrics import MemoryRouter, levenshtein_similarity, load_jsonl, strip_thinking
 
 
+def select_compute_dtype() -> torch.dtype:
+    """Use bfloat16 on Ampere+ (SM >= 8.0) and float16 on Turing/T4 (SM 7.5) or CPU."""
+    if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8:
+        return torch.bfloat16
+    return torch.float16
+
+
 def _to_token_ids(encoded) -> list[int]:
     if isinstance(encoded, dict) or hasattr(encoded, "input_ids"):
         encoded = encoded["input_ids"]
@@ -88,6 +95,22 @@ def compute_reverse_kl(
     return kl * (temperature ** 2)
 
 
+def _trim_generated_ids(
+    raw_gen: list[int],
+    eos_token_id: int | None,
+    pad_token_id: int | None,
+    fallback_ids: list[int],
+) -> list[int]:
+    gen_ids: list[int] = []
+    for tok in raw_gen:
+        if pad_token_id is not None and tok == pad_token_id and pad_token_id != eos_token_id:
+            break
+        gen_ids.append(tok)
+        if eos_token_id is not None and tok == eos_token_id:
+            break
+    return gen_ids if gen_ids else list(fallback_ids)
+
+
 def sleep_consolidate_task(
     base_model,
     tokenizer,
@@ -96,10 +119,15 @@ def sleep_consolidate_task(
     bank_dir: Path,
     epochs: int,
     lr: float,
+    rollout_max_tokens: int = 32,
+    rollout_every: int = 2,
 ) -> object:
     task_id = task["task_id"]
     adapter_name = f"lora_slow_{task_id}"
-    print(f"\n[Sleep Stage 1] Unlocking low-rank expert '{adapter_name}' for Task {task_id}: {task['domain']}")
+    print(
+        f"\n[Sleep Stage 1] Unlocking low-rank expert '{adapter_name}' for Task {task_id}: {task['domain']}",
+        flush=True,
+    )
 
     lora_cfg = LoraConfig(
         r=LORA_CFG.r,
@@ -113,66 +141,126 @@ def sleep_consolidate_task(
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=SLEEP_CFG.weight_decay)
 
+    # Pre-tokenize once per task to avoid repeated CPU tokenization every epoch
+    prepared = []
+    for qa in task["qa_pairs"]:
+        q = qa["question"]
+        ref_answer = qa["answer"]
+        student_prompt_ids = build_student_prompt(tokenizer, q)
+        teacher_prompt_ids = build_teacher_prompt(tokenizer, task["passage"], q)
+        ref_tokens = tokenizer.encode(ref_answer, add_special_tokens=False)
+        ref_ids = ref_tokens + [tokenizer.eos_token_id]
+        anchor_seq = torch.tensor([student_prompt_ids + ref_ids], dtype=torch.long, device=model.device)
+        anchor_labels = anchor_seq.clone()
+        anchor_labels[:, : len(student_prompt_ids)] = -100
+        prepared.append(
+            {
+                "ref_answer": ref_answer,
+                "ref_tokens": ref_tokens,
+                "student_prompt_ids": student_prompt_ids,
+                "teacher_prompt_ids": teacher_prompt_ids,
+                "anchor_seq": anchor_seq,
+                "anchor_labels": anchor_labels,
+            }
+        )
+
+    # Left-pad student prompts once for batched on-policy rollouts
+    max_prompt_len = max(len(item["student_prompt_ids"]) for item in prepared)
+    pad_id = tokenizer.pad_token_id
+    padded_ids, padded_masks = [], []
+    for item in prepared:
+        ids = item["student_prompt_ids"]
+        pad_len = max_prompt_len - len(ids)
+        padded_ids.append([pad_id] * pad_len + ids)
+        padded_masks.append([0] * pad_len + [1] * len(ids))
+    batch_student_input_ids = torch.tensor(padded_ids, dtype=torch.long, device=model.device)
+    batch_student_attention_mask = torch.tensor(padded_masks, dtype=torch.long, device=model.device)
+
+    rollout_every = max(1, rollout_every)
+    cached_rollouts: list[dict] = []
+
     for epoch in range(1, epochs + 1):
         epoch_gkd = 0.0
         epoch_lti_loss = 0.0
         epoch_lti_sim = 0.0
 
-        for qa in task["qa_pairs"]:
-            q = qa["question"]
-            ref_answer = qa["answer"]
-
-            student_prompt_ids = build_student_prompt(tokenizer, q)
-            teacher_prompt_ids = build_teacher_prompt(tokenizer, task["passage"], q)
-
-            # 1) On-Policy Rollout from Student (no passage in context)
+        if (epoch - 1) % rollout_every == 0:
+            # 1) Batched On-Policy Rollout from Student (no passage in context)
             model.eval()
-            s_prompt_tensor = torch.tensor([student_prompt_ids], dtype=torch.long, device=model.device)
-            with torch.no_grad():
-                rollout_out = model.generate(
-                    input_ids=s_prompt_tensor,
-                    attention_mask=torch.ones_like(s_prompt_tensor),
-                    max_new_tokens=48,
-                    do_sample=True,
-                    temperature=SLEEP_CFG.rollout_temperature,
-                    top_k=MODEL_CFG.top_k,
-                    pad_token_id=tokenizer.pad_token_id,
+            model.config.use_cache = True
+            try:
+                with torch.no_grad():
+                    rollout_out = model.generate(
+                        input_ids=batch_student_input_ids,
+                        attention_mask=batch_student_attention_mask,
+                        max_new_tokens=rollout_max_tokens,
+                        do_sample=True,
+                        temperature=SLEEP_CFG.rollout_temperature,
+                        top_k=MODEL_CFG.top_k,
+                        pad_token_id=pad_id,
+                        use_cache=True,
+                    )
+            finally:
+                model.config.use_cache = False
+
+            cached_rollouts = []
+            for i, item in enumerate(prepared):
+                raw_gen = rollout_out[i, max_prompt_len:].tolist()
+                gen_ids = _trim_generated_ids(
+                    raw_gen, tokenizer.eos_token_id, pad_id, item["ref_tokens"]
                 )
-            gen_ids = rollout_out[0][len(student_prompt_ids) :].tolist()
-            if not gen_ids:
-                gen_ids = tokenizer.encode(ref_answer, add_special_tokens=False)
-            gen_text = strip_thinking(tokenizer.decode(gen_ids, skip_special_tokens=True))
+                gen_text = strip_thinking(tokenizer.decode(gen_ids, skip_special_tokens=True))
 
-            # 2) LTI Reward (Levenshtein similarity against target fact)
-            lti_sim = levenshtein_similarity(gen_text, ref_answer)
-            epoch_lti_sim += lti_sim
+                # 2) LTI Reward (Levenshtein similarity against target fact)
+                lti_sim = levenshtein_similarity(gen_text, item["ref_answer"])
 
-            # 3) Teacher Logits on Student's On-Policy Rollout (Shared Base, adapter disabled)
-            teacher_seq = torch.tensor([teacher_prompt_ids + gen_ids], dtype=torch.long, device=model.device)
-            t_start = len(teacher_prompt_ids) - 1
-            t_end = t_start + len(gen_ids)
-            with model.disable_adapter(), torch.no_grad():
-                t_logits = model(input_ids=teacher_seq).logits[:, t_start:t_end, :].detach()
+                # 3) Teacher Logits on Student's On-Policy Rollout (Shared Base, adapter disabled)
+                teacher_seq = torch.tensor(
+                    [item["teacher_prompt_ids"] + gen_ids], dtype=torch.long, device=model.device
+                )
+                t_start = len(item["teacher_prompt_ids"]) - 1
+                t_end = t_start + len(gen_ids)
+                with model.disable_adapter(), torch.no_grad():
+                    t_logits = (
+                        model(input_ids=teacher_seq, use_cache=False)
+                        .logits[:, t_start:t_end, :]
+                        .detach()
+                    )
 
-            # 4) Student Forward on On-Policy Rollout (adapter enabled, gradients active)
-            model.train()
-            optimizer.zero_grad()
+                student_seq = torch.tensor(
+                    [item["student_prompt_ids"] + gen_ids], dtype=torch.long, device=model.device
+                )
+                s_start = len(item["student_prompt_ids"]) - 1
+                s_end = s_start + len(gen_ids)
+                cached_rollouts.append(
+                    {
+                        "lti_sim": lti_sim,
+                        "t_logits": t_logits,
+                        "student_seq": student_seq,
+                        "s_start": s_start,
+                        "s_end": s_end,
+                    }
+                )
 
-            student_seq = torch.tensor([student_prompt_ids + gen_ids], dtype=torch.long, device=model.device)
-            s_start = len(student_prompt_ids) - 1
-            s_end = s_start + len(gen_ids)
-            s_logits = model(input_ids=student_seq).logits[:, s_start:s_end, :]
+        # 4) Student Forward + LTI-Weighted Imitation Anchor (gradients active)
+        model.config.use_cache = False
+        model.train()
+        for item, rollout in zip(prepared, cached_rollouts):
+            optimizer.zero_grad(set_to_none=True)
 
-            gkd_loss = compute_reverse_kl(s_logits, t_logits, SLEEP_CFG.kl_temperature)
+            s_logits = model(input_ids=rollout["student_seq"], use_cache=False).logits[
+                :, rollout["s_start"] : rollout["s_end"], :
+            ]
+            gkd_loss = compute_reverse_kl(s_logits, rollout["t_logits"], SLEEP_CFG.kl_temperature)
 
             # 5) LTI-Weighted Imitation Anchor (prevents drift when on-policy rollout misses the fact)
-            ref_ids = tokenizer.encode(ref_answer, add_special_tokens=False) + [tokenizer.eos_token_id]
-            anchor_seq = torch.tensor([student_prompt_ids + ref_ids], dtype=torch.long, device=model.device)
-            anchor_labels = anchor_seq.clone()
-            anchor_labels[:, : len(student_prompt_ids)] = -100
-            imitation_ce = model(input_ids=anchor_seq, labels=anchor_labels).loss
+            imitation_ce = model(
+                input_ids=item["anchor_seq"],
+                labels=item["anchor_labels"],
+                use_cache=False,
+            ).loss
             # Higher weight when LTI similarity is still low
-            lti_scale = (1.0 - lti_sim) + 0.25
+            lti_scale = (1.0 - rollout["lti_sim"]) + 0.25
             weighted_imitation = lti_scale * imitation_ce
 
             total_loss = (
@@ -185,11 +273,13 @@ def sleep_consolidate_task(
 
             epoch_gkd += float(gkd_loss.item())
             epoch_lti_loss += float(imitation_ce.item())
+            epoch_lti_sim += rollout["lti_sim"]
 
-        n = len(task["qa_pairs"])
+        n = len(prepared)
         print(
             f"  Epoch {epoch}/{epochs} | GKD Reverse-KL: {epoch_gkd/n:.4f} "
-            f"| Imitation CE: {epoch_lti_loss/n:.4f} | Avg LTI Sim: {epoch_lti_sim/n:.3f}"
+            f"| Imitation CE: {epoch_lti_loss/n:.4f} | Avg LTI Sim: {epoch_lti_sim/n:.3f}",
+            flush=True,
         )
 
     # 6) Save Frozen Slow Expert & Register in Router
@@ -204,11 +294,11 @@ def sleep_consolidate_task(
         domain=task["domain"],
         prototype_text=prototype_text,
     )
-    print(f"  [Consolidated] Frozen '{adapter_name}' -> {save_dir}")
+    print(f"  [Consolidated] Frozen '{adapter_name}' -> {save_dir}", flush=True)
 
     # 7) Synaptic Pruning: detach adapter & clear temporary memory
     unloaded = model.unload()
-    del optimizer
+    del cached_rollouts, optimizer
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -220,6 +310,8 @@ def main() -> None:
     parser.add_argument("--tasks", type=int, nargs="+", default=[1, 2, 3])
     parser.add_argument("--epochs", type=int, default=SLEEP_CFG.epochs)
     parser.add_argument("--lr", type=float, default=SLEEP_CFG.lr)
+    parser.add_argument("--rollout-max-tokens", type=int, default=32)
+    parser.add_argument("--rollout-every", type=int, default=2)
     parser.add_argument("--tasks-file", type=Path, default=DATA_DIR / "tasks.jsonl")
     parser.add_argument("--bank-dir", type=Path, default=SLEEP_CFG.sleep_bank_dir)
     args = parser.parse_args()
@@ -232,7 +324,7 @@ def main() -> None:
     bnb_config = BitsAndBytesConfig(
         load_in_4bit=True,
         bnb_4bit_quant_type="nf4",
-        bnb_4bit_compute_dtype=torch.bfloat16,
+        bnb_4bit_compute_dtype=select_compute_dtype(),
         bnb_4bit_use_double_quant=True,
     )
     base_model = AutoModelForCausalLM.from_pretrained(
@@ -241,7 +333,7 @@ def main() -> None:
         quantization_config=bnb_config,
         device_map="auto",
     )
-    base_model = prepare_model_for_kbit_training(base_model)
+    base_model = prepare_model_for_kbit_training(base_model, use_gradient_checkpointing=False)
 
     router = MemoryRouter(args.bank_dir / "router_index.json")
 
@@ -254,9 +346,11 @@ def main() -> None:
             bank_dir=args.bank_dir,
             epochs=args.epochs,
             lr=args.lr,
+            rollout_max_tokens=args.rollout_max_tokens,
+            rollout_every=max(1, args.rollout_every),
         )
 
-    print(f"\n[Sleep Stage 1] All requested tasks consolidated into {args.bank_dir}")
+    print(f"\n[Sleep Stage 1] All requested tasks consolidated into {args.bank_dir}", flush=True)
 
 
 if __name__ == "__main__":

@@ -22,6 +22,13 @@ from config import DATA_DIR, LORA_CFG, MODEL_CFG, SLEEP_CFG
 from src.metrics import MemoryRouter, save_jsonl, strip_thinking
 
 
+def select_compute_dtype() -> torch.dtype:
+    """Use bfloat16 on Ampere+ (SM >= 8.0) and float16 on Turing/T4 (SM 7.5) or CPU."""
+    if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8:
+        return torch.bfloat16
+    return torch.float16
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Sleep Stage 2: Dreaming (Random Expert Mixing)")
     parser.add_argument("--bank-dir", type=Path, default=SLEEP_CFG.sleep_bank_dir)
@@ -46,7 +53,7 @@ def main() -> None:
     bnb_config = BitsAndBytesConfig(
         load_in_4bit=True,
         bnb_4bit_quant_type="nf4",
-        bnb_4bit_compute_dtype=torch.bfloat16,
+        bnb_4bit_compute_dtype=select_compute_dtype(),
         bnb_4bit_use_double_quant=True,
     )
     base_model = AutoModelForCausalLM.from_pretrained(
