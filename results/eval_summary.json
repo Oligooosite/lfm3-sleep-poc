@@ -1,0 +1,21 @@
+{
+  "base": {
+    "tasks": {
+      "task_1": {
+        "match": 0.0,
+        "f1": 0.039
+      },
+      "task_2": {
+        "match": 0.0,
+        "f1": 0.0261
+      },
+      "task_3": {
+        "match": 0.0,
+        "f1": 0.0296
+      }
+    },
+    "general_retention": {
+      "match": 1.0
+    }
+  }
+}

@@ -1,0 +1,20 @@
+# Python & virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Model weights & training checkpoints
+checkpoints/
+*.safetensors
+*.gguf
+*.bin
+*.pt
+
+# Notebooks & OS clutter
+.ipynb_checkpoints/
+.DS_Store
+*.log
+.env
