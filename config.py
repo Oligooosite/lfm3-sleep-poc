@@ -38,10 +38,10 @@ class SleepConfig:
     weight_decay: float = 0.01
     kl_temperature: float = 1.0
     # Balance between On-Policy Reverse KL (GKD) and LTI-weighted imitation anchor
-    gkd_weight: float = 0.4
-    lti_imitation_weight: float = 0.6
+    gkd_weight: float = 0.25
+    lti_imitation_weight: float = 0.75
     grad_clip: float = 1.0
-    rollout_temperature: float = 0.7
+    rollout_temperature: float = 0.3
     sleep_bank_dir: Path = field(default_factory=lambda: CHECKPOINT_DIR / "sleep_bank")
     sft_dir: Path = field(default_factory=lambda: CHECKPOINT_DIR / "baseline_sft")
     dream_dir: Path = field(default_factory=lambda: CHECKPOINT_DIR / "dream_adapter")

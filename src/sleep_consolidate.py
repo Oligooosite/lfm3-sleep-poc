@@ -140,6 +140,9 @@ def sleep_consolidate_task(
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=SLEEP_CFG.weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(1, epochs), eta_min=lr * 0.1
+    )
 
     # Pre-tokenize once per task to avoid repeated CPU tokenization every epoch
     prepared = []
@@ -178,6 +181,7 @@ def sleep_consolidate_task(
     batch_student_attention_mask = torch.tensor(padded_masks, dtype=torch.long, device=model.device)
 
     rollout_every = max(1, rollout_every)
+    rollout_batch_size = 6
     cached_rollouts: list[dict] = []
 
     for epoch in range(1, epochs + 1):
@@ -186,20 +190,26 @@ def sleep_consolidate_task(
         epoch_lti_sim = 0.0
 
         if (epoch - 1) % rollout_every == 0:
-            # 1) Batched On-Policy Rollout from Student (no passage in context)
+            # 1) Batched On-Policy Rollout from Student (chunked to fit T4 VRAM)
             model.eval()
             model.config.use_cache = False
+            rollout_chunks = []
             with torch.no_grad():
-                rollout_out = model.generate(
-                    input_ids=batch_student_input_ids,
-                    attention_mask=batch_student_attention_mask,
-                    max_new_tokens=rollout_max_tokens,
-                    do_sample=True,
-                    temperature=SLEEP_CFG.rollout_temperature,
-                    top_k=MODEL_CFG.top_k,
-                    pad_token_id=pad_id,
-                    use_cache=False,
-                )
+                for start in range(0, len(prepared), rollout_batch_size):
+                    end = start + rollout_batch_size
+                    rollout_chunks.append(
+                        model.generate(
+                            input_ids=batch_student_input_ids[start:end],
+                            attention_mask=batch_student_attention_mask[start:end],
+                            max_new_tokens=rollout_max_tokens,
+                            do_sample=True,
+                            temperature=SLEEP_CFG.rollout_temperature,
+                            top_k=MODEL_CFG.top_k,
+                            pad_token_id=pad_id,
+                            use_cache=False,
+                        )
+                    )
+            rollout_out = torch.cat(rollout_chunks, dim=0)
 
             cached_rollouts = []
             for i, item in enumerate(prepared):
@@ -284,17 +294,22 @@ def sleep_consolidate_task(
 
         n = len(prepared)
         print(
-            f"  Epoch {epoch}/{epochs} | GKD Reverse-KL: {epoch_gkd/n:.4f} "
+            f"  Epoch {epoch}/{epochs} | LR: {scheduler.get_last_lr()[0]:.2e} "
+            f"| GKD Reverse-KL: {epoch_gkd/n:.4f} "
             f"| Imitation CE: {epoch_lti_loss/n:.4f} | Avg LTI Sim: {epoch_lti_sim/n:.3f}",
             flush=True,
         )
+        scheduler.step()
 
     # 6) Save Frozen Slow Expert & Register in Router
     save_dir = bank_dir / adapter_name
     save_dir.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(save_dir)
 
-    prototype_text = f"{task['domain']} " + " ".join(qa["question"] for qa in task["qa_pairs"])
+    prototype_text = (
+        f"{task['domain']} {task['passage']} "
+        + " ".join(qa["question"] for qa in task["qa_pairs"])
+    )
     router.register(
         adapter_name=adapter_name,
         task_id=task_id,
@@ -314,7 +329,7 @@ def sleep_consolidate_task(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Sleep Stage 1: On-Policy GKD + Frozen Slow LoRA")
-    parser.add_argument("--tasks", type=int, nargs="+", default=[1, 2, 3])
+    parser.add_argument("--tasks", type=int, nargs="+", default=None)
     parser.add_argument("--epochs", type=int, default=SLEEP_CFG.epochs)
     parser.add_argument("--lr", type=float, default=SLEEP_CFG.lr)
     parser.add_argument("--rollout-max-tokens", type=int, default=32)
@@ -323,7 +338,9 @@ def main() -> None:
     parser.add_argument("--bank-dir", type=Path, default=SLEEP_CFG.sleep_bank_dir)
     args = parser.parse_args()
 
-    all_tasks = {t["task_id"]: t for t in load_jsonl(args.tasks_file)}
+    tasks_list = load_jsonl(args.tasks_file)
+    all_tasks = {t["task_id"]: t for t in tasks_list}
+    task_ids = args.tasks if args.tasks is not None else [t["task_id"] for t in tasks_list]
     tokenizer = AutoTokenizer.from_pretrained(MODEL_CFG.hf_model_id, trust_remote_code=True)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -344,7 +361,7 @@ def main() -> None:
 
     router = MemoryRouter(args.bank_dir / "router_index.json")
 
-    for task_id in args.tasks:
+    for task_id in task_ids:
         base_model = sleep_consolidate_task(
             base_model=base_model,
             tokenizer=tokenizer,

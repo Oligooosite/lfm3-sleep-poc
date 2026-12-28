@@ -67,14 +67,16 @@ def format_sft_example(tokenizer, question: str, answer: str) -> tuple[torch.Ten
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Continual SFT Baseline (Single Overwritten LoRA)")
-    parser.add_argument("--tasks", type=int, nargs="+", default=[1, 2, 3])
+    parser.add_argument("--tasks", type=int, nargs="+", default=None)
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--tasks-file", type=Path, default=DATA_DIR / "tasks.jsonl")
     parser.add_argument("--output-dir", type=Path, default=SLEEP_CFG.sft_dir)
     args = parser.parse_args()
 
-    all_tasks = {t["task_id"]: t for t in load_jsonl(args.tasks_file)}
+    tasks_list = load_jsonl(args.tasks_file)
+    all_tasks = {t["task_id"]: t for t in tasks_list}
+    task_ids = args.tasks if args.tasks is not None else [t["task_id"] for t in tasks_list]
     tokenizer = AutoTokenizer.from_pretrained(MODEL_CFG.hf_model_id, trust_remote_code=True)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -103,9 +105,9 @@ def main() -> None:
     model: PeftModel = get_peft_model(base_model, lora_cfg)
     model.train()
 
-    for task_id in args.tasks:
+    for task_id in task_ids:
         task = all_tasks[task_id]
-        print(f"\n[Baseline SFT] Sequentially fine-tuning on Task {task_id}: {task['domain']}")
+        print(f"\n[Baseline SFT] Sequentially fine-tuning on Task {task_id}: {task['domain']}", flush=True)
         optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
 
         for epoch in range(1, args.epochs + 1):
@@ -123,13 +125,13 @@ def main() -> None:
                 total_loss += float(out.loss.item())
 
             avg_loss = total_loss / len(task["qa_pairs"])
-            print(f"  Epoch {epoch}/{args.epochs} | SFT Loss: {avg_loss:.4f}")
+            print(f"  Epoch {epoch}/{args.epochs} | SFT Loss: {avg_loss:.4f}", flush=True)
 
         # Save snapshot after each task so you can measure forgetting step-by-step
         snap_dir = args.output_dir / f"after_task_{task_id}"
         snap_dir.mkdir(parents=True, exist_ok=True)
         model.save_pretrained(snap_dir)
-        print(f"  Saved snapshot -> {snap_dir}")
+        print(f"  Saved snapshot -> {snap_dir}", flush=True)
 
     final_dir = args.output_dir / "final"
     final_dir.mkdir(parents=True, exist_ok=True)

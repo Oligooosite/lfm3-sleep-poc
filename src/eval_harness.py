@@ -67,7 +67,17 @@ def answer_query_hf(model, tokenizer, question: str, passage: str | None = None)
     return strip_thinking(tokenizer.decode(gen_ids, skip_special_tokens=True))
 
 
-def evaluate_mlx(tasks: list[dict], general: list[dict], with_context: bool) -> dict:
+def get_eval_pairs(task: dict, eval_split: str) -> list[dict]:
+    if eval_split == "eval":
+        return task.get("eval_qa_pairs") or task["qa_pairs"]
+    if eval_split == "both":
+        return task["qa_pairs"] + task.get("eval_qa_pairs", [])
+    return task["qa_pairs"]
+
+
+def evaluate_mlx(
+    tasks: list[dict], general: list[dict], with_context: bool, eval_split: str = "eval"
+) -> dict:
     from mlx_vlm import generate, load
     from mlx_vlm.prompt_utils import apply_chat_template
 
@@ -102,7 +112,7 @@ def evaluate_mlx(tasks: list[dict], general: list[dict], with_context: bool) -> 
     report: dict = {"tasks": {}, "general_retention": {}}
     for t in tasks:
         matches, f1s = [], []
-        for qa in t["qa_pairs"]:
+        for qa in get_eval_pairs(t, eval_split):
             pred = run_one(qa["question"], t["passage"] if with_context else None)
             matches.append(substring_match(pred, qa["answer"]))
             f1s.append(token_f1(pred, qa["answer"]))
@@ -130,6 +140,7 @@ def evaluate_hf(
     general: list[dict],
     load_in_4bit: bool,
     oracle_router: bool,
+    eval_split: str = "eval",
 ) -> dict:
     import torch
     from peft import PeftModel
@@ -162,7 +173,7 @@ def evaluate_hf(
             res = {"tasks": {}, "general_retention": {}}
             for t in tasks:
                 matches, f1s = [], []
-                for qa in t["qa_pairs"]:
+                for qa in get_eval_pairs(t, eval_split):
                     pred = answer_query_hf(
                         base_model,
                         tokenizer,
@@ -192,7 +203,7 @@ def evaluate_hf(
             res = {"tasks": {}, "general_retention": {}}
             for t in tasks:
                 matches, f1s = [], []
-                for qa in t["qa_pairs"]:
+                for qa in get_eval_pairs(t, eval_split):
                     pred = answer_query_hf(sft_model, tokenizer, qa["question"])
                     matches.append(substring_match(pred, qa["answer"]))
                     f1s.append(token_f1(pred, qa["answer"]))
@@ -228,7 +239,7 @@ def evaluate_hf(
             res = {"tasks": {}, "general_retention": {}}
             for t in tasks:
                 matches, f1s = [], []
-                for qa in t["qa_pairs"]:
+                for qa in get_eval_pairs(t, eval_split):
                     if oracle_router:
                         target_adapter = f"lora_slow_{t['task_id']}"
                     else:
@@ -265,16 +276,21 @@ def evaluate_hf(
 
 
 def print_table(summary: dict) -> None:
+    task_keys = sorted(
+        {k for data in summary.values() for k in data.get("tasks", {})},
+        key=lambda k: int(k.split("_")[-1]) if k.split("_")[-1].isdigit() else 999,
+    )
     print("\n================ SLEEP FRAMEWORK PoC SUMMARY ================")
-    header = f"{'Mode':<10} | {'Task 1':>8} | {'Task 2':>8} | {'Task 3':>8} | {'General':>8}"
+    cols = [f"{'Mode':<10}"] + [f"{'Task ' + k.split('_')[-1]:>8}" for k in task_keys] + [f"{'Avg':>8}", f"{'General':>8}"]
+    header = " | ".join(cols)
     print(header)
     print("-" * len(header))
     for mode, data in summary.items():
-        t1 = data["tasks"].get("task_1", {}).get("match", 0.0)
-        t2 = data["tasks"].get("task_2", {}).get("match", 0.0)
-        t3 = data["tasks"].get("task_3", {}).get("match", 0.0)
+        vals = [data["tasks"].get(k, {}).get("match", 0.0) for k in task_keys]
+        avg = sum(vals) / len(vals) if vals else 0.0
         gen = data["general_retention"].get("match", 0.0)
-        print(f"{mode:<10} | {t1:>7.1%} | {t2:>7.1%} | {t3:>7.1%} | {gen:>7.1%}")
+        row = [f"{mode:<10}"] + [f"{v:>7.1%}" for v in vals] + [f"{avg:>7.1%}", f"{gen:>7.1%}"]
+        print(" | ".join(row))
     print("=============================================================\n")
 
 
@@ -284,6 +300,7 @@ def main() -> None:
     parser.add_argument("--backend", choices=["mlx", "hf"], default="hf")
     parser.add_argument("--load-in-4bit", action="store_true")
     parser.add_argument("--oracle-router", action="store_true")
+    parser.add_argument("--eval-split", choices=["eval", "train", "both"], default="eval")
     parser.add_argument("--tasks-file", type=Path, default=DATA_DIR / "tasks.jsonl")
     parser.add_argument("--general-file", type=Path, default=DATA_DIR / "general_retention.jsonl")
     parser.add_argument("--output", type=Path, default=RESULTS_DIR / "eval_summary.json")
@@ -295,9 +312,15 @@ def main() -> None:
     if args.backend == "mlx":
         if args.mode not in ("base", "wake"):
             raise ValueError("MLX backend supports `--mode base` and `--mode wake`. Use `--backend hf` for PEFT adapters.")
-        summary = {args.mode: evaluate_mlx(tasks, general, with_context=(args.mode == "wake"))}
+        summary = {
+            args.mode: evaluate_mlx(
+                tasks, general, with_context=(args.mode == "wake"), eval_split=args.eval_split
+            )
+        }
     else:
-        summary = evaluate_hf(args.mode, tasks, general, args.load_in_4bit, args.oracle_router)
+        summary = evaluate_hf(
+            args.mode, tasks, general, args.load_in_4bit, args.oracle_router, eval_split=args.eval_split
+        )
 
     print_table(summary)
     args.output.parent.mkdir(parents=True, exist_ok=True)
