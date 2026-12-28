@@ -193,27 +193,24 @@ def sleep_consolidate_task(
             # 1) Batched On-Policy Rollout from Student (chunked to fit T4 VRAM)
             model.eval()
             model.config.use_cache = False
-            rollout_chunks = []
+            raw_gens: list[list[int]] = []
             with torch.no_grad():
                 for start in range(0, len(prepared), rollout_batch_size):
                     end = start + rollout_batch_size
-                    rollout_chunks.append(
-                        model.generate(
-                            input_ids=batch_student_input_ids[start:end],
-                            attention_mask=batch_student_attention_mask[start:end],
-                            max_new_tokens=rollout_max_tokens,
-                            do_sample=True,
-                            temperature=SLEEP_CFG.rollout_temperature,
-                            top_k=MODEL_CFG.top_k,
-                            pad_token_id=pad_id,
-                            use_cache=False,
-                        )
+                    chunk_out = model.generate(
+                        input_ids=batch_student_input_ids[start:end],
+                        attention_mask=batch_student_attention_mask[start:end],
+                        max_new_tokens=rollout_max_tokens,
+                        do_sample=True,
+                        temperature=SLEEP_CFG.rollout_temperature,
+                        top_k=MODEL_CFG.top_k,
+                        pad_token_id=pad_id,
+                        use_cache=False,
                     )
-            rollout_out = torch.cat(rollout_chunks, dim=0)
+                    raw_gens.extend(chunk_out[:, max_prompt_len:].tolist())
 
             cached_rollouts = []
-            for i, item in enumerate(prepared):
-                raw_gen = rollout_out[i, max_prompt_len:].tolist()
+            for raw_gen, item in zip(raw_gens, prepared):
                 gen_ids = _trim_generated_ids(
                     raw_gen, tokenizer.eos_token_id, pad_id, item["ref_tokens"]
                 )
